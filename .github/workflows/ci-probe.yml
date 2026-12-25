@@ -1,7 +1,0 @@
-name: 探针
-on: workflow_dispatch
-jobs:
-  p:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo ok
