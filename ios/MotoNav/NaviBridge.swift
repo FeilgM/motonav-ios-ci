@@ -125,6 +125,7 @@ final class NaviBridge: NSObject, ObservableObject {
     private var tick: Timer?
     private var lastRoadText = ""
     private var lastBottomText = ""
+    private var lastDeviceRoad = ""
     private var tripMeters = 0.0, tripMaxKmh = 0, tripStarted = Date()
     private var tripPosition: (lat: Double,lng: Double)?
     private var lastTrip = ""
@@ -539,7 +540,7 @@ final class NaviBridge: NSObject, ObservableObject {
         curDir = ""; curAngle = nil; angleKey = ""; lastRouteKey = ""
         baseDist = 0; speedMps = 0
         shownDir = ""; shownDist = -1; lastSent = ""
-        lastRoadText = ""; lastBottomText = ""; lastTrip = ""; lastSpeedMsg = ""; rerouting = false
+        lastRoadText = ""; lastBottomText = ""; lastDeviceRoad = ""; lastTrip = ""; lastSpeedMsg = ""; rerouting = false
         lightBase = -1; lastLightMsg = ""
         lastCamMsg = ""; lastCamAt = .distantPast; camLimit = 0; camMinDist = Int.max; lastCamMapMsg = ""
         camPts = []; cruiseCamPts = []; facPts = [:]; navFacPts = []; routeFacKey = ""; uiRemainM = 0; uiRemainS = 0
@@ -662,6 +663,16 @@ final class NaviBridge: NSObject, ObservableObject {
         if road != lastRoadText {
             lastRoadText = road
             TextImage.send(slot: 0, road, maxW: 290, size: 26, minSize: 18)
+        }
+        // 圆屏 v3.0.2 原生文字：顶部小字=转向指令（设备端按枚举渲染），下方大字=路名，
+        // 走文本命令 #rn 下发（旧版只发灰度图 B 帧，固件已不解析图片）。
+        let deviceRoad: String
+        if dir == "A" { deviceRoad = "" }
+        else if dir == "S" { deviceRoad = !curRoad.isEmpty ? curRoad : nextRoad }
+        else { deviceRoad = !nextRoad.isEmpty ? nextRoad : curRoad }
+        if deviceRoad != lastDeviceRoad {
+            lastDeviceRoad = deviceRoad
+            BleLink.shared.send(deviceRoad.isEmpty ? "#rn" : "#rn,\(deviceRoad)")
         }
         let km = remainM >= 1000 ? String(format: "%.1fkm", Double(remainM) / 1000) : "\(remainM)m"
         let eta = Calendar.current.date(byAdding: .second, value: remainS, to: Date()) ?? Date()
