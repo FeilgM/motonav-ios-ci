@@ -169,6 +169,7 @@ final class NaviBridge: NSObject, ObservableObject {
     private var vecRouteKey = ""
     private var vecMapData: VectorMapWire.MapData?
     private var vecAllLengthM = 0
+    private var mbDiagKey = ""
     private weak var suggestRoute: AMapNaviRoute?
     private var suggestTimer: Timer?
     private var tunnelRouteKey = ""
@@ -694,8 +695,15 @@ final class NaviBridge: NSObject, ObservableObject {
     // MARK: - 纯矢量路网（#MB / #P）
 
     private func resetVectorMap() {
-        vecMapData = nil; vecRouteKey = ""; vecSeq = 0; vecAllLengthM = 0
+        vecMapData = nil; vecRouteKey = ""; vecSeq = 0; vecAllLengthM = 0; mbDiagKey = ""
         BleLink.shared.clearVectorMap()
+    }
+
+    /// 临时诊断：把 #MB 推送各阶段状态通过 #dbg 文本发到圆屏串口日志（同一路线只报一次）
+    private func mbDiag(_ tag: String, rk: String) {
+        guard mbDiagKey != rk else { return }
+        mbDiagKey = rk
+        BleLink.shared.send("#dbg," + tag)
     }
 
     /// 新路线整包推 #MB：先用 steps 骨架立刻出图，OSM 周边道路到达后以新 seq 覆盖一次
@@ -703,12 +711,16 @@ final class NaviBridge: NSObject, ObservableObject {
         guard Settings.shared.mapOn else {
             vecMapData = nil; vecRouteKey = ""
             BleLink.shared.clearVectorMap()
+            mbDiag("OFF", rk: rk)
             return
         }
         let route: [VectorMapWire.GeoPoint] = r.routeCoordinates.map {
             (lat: Double($0.latitude), lng: Double($0.longitude))
         }
-        guard route.count >= 2 else { return }
+        guard route.count >= 2 else {
+            mbDiag("RCNT\(route.count)_W\(BleLink.shared.maxWrite)", rk: rk)
+            return
+        }
         let segments: [[VectorMapWire.GeoPoint]] = (r.routeSegments ?? []).map { seg in
             seg.coordinates.map { (lat: Double($0.latitude), lng: Double($0.longitude)) }
         }
@@ -717,13 +729,21 @@ final class NaviBridge: NSObject, ObservableObject {
 
         func emit(_ roads: [VectorMapWire.RoadLine]) {
             guard self.vecRouteKey == rk else { return }
-            guard let md = VectorMapWire.build(route: route, roads: roads) else { return }
-            let frames = VectorMapWire.encodeFrames(data: md, seq: self.vecSeq + 1, maxWrite: BleLink.shared.maxWrite)
-            if frames.isEmpty { return }
+            guard let md = VectorMapWire.build(route: route, roads: roads) else {
+                self.mbDiag("BLDNIL", rk: rk)
+                return
+            }
+            let mw = BleLink.shared.maxWrite
+            let frames = VectorMapWire.encodeFrames(data: md, seq: self.vecSeq + 1, maxWrite: mw)
+            if frames.isEmpty {
+                self.mbDiag("EMPTY_W\(mw)_RC\(route.count)_RD\(md.roads.count)_RT\(md.route.count)", rk: rk)
+                return
+            }
             self.vecSeq = (self.vecSeq + 1) & 0xFFFF
             if self.vecSeq == 0 { self.vecSeq = 1 }
             self.vecMapData = md
             BleLink.shared.sendVectorMap(frames)
+            self.mbDiag("OK_N\(frames.count)_W\(mw)_RC\(route.count)_RD\(md.roads.count)", rk: rk)
         }
         let skeleton = VectorMapWire.buildStepSkeleton(segments: segments)
         emit(skeleton)
@@ -1238,6 +1258,8 @@ extension NaviBridge {
             let ak = "\(rk):\(step):\(icon)"
             if ak != angleKey { angleKey = ak; curAngle = turnAngle(step: step, icon: icon, dir: dir) }
             updateRouteFacilities(r, key: rk, remain: n.routeRemainDistance)
+        } else {
+            mbDiag("NOROUTE", rk: "NOROUTE")
         }
         uiRemainM = n.routeRemainDistance; uiRemainS = n.routeRemainTime
         baseDist = n.segmentRemainDistance

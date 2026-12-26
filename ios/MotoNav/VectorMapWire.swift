@@ -13,8 +13,9 @@ final class VectorMapWire {
     static let roadPoints = 24
     static let routePoints = 96
     static let norm = 1000
-    static let chunk = 234          // v1 最大载荷；v2 由 maxWrite 自适应（<=234）
+    static let chunk = 234          // v1 最大载荷；v2 由 maxWrite 自适应（<=232）
     static let headerV2 = 12        // v2 头：#MB + ver(2) + seq(2) + total(2) + idx(2) + chunk(2)
+    static let frameMax = 244       // 设备端 nav_ble 单条 BLE 写入硬上限（>244B 整帧丢弃）
     static let maxPackets = 32      // 与设备端 NAV_MAP_MAX_PACKETS 一致
     static let minChunk = 32
     private static let pad = 0.05
@@ -235,7 +236,8 @@ final class VectorMapWire {
     /// chunk 随 maxWrite 自适应：iPhone ATT_MTU=185 → 单次可写约 182B → chunk=170
     /// （旧版固定 234 + 10B 头需 244，被 guard 跳过，设备永远只显示演示网格）。
     static func encodeFrames(data: MapData, seq: Int, maxWrite: Int) -> [Data] {
-        let ch = min(chunk, maxWrite - headerV2)
+        // v2 头 12B + 载荷必须 <= 设备端 244B 写入上限；否则整帧会被设备静默丢弃。
+        let ch = min(chunk, frameMax - headerV2, maxWrite - headerV2)
         guard ch >= minChunk else { return [] }
         var payload = encodePayload(data)
         if (payload.count + ch - 1) / ch > maxPackets {
