@@ -13,8 +13,10 @@ final class VectorMapWire {
     static let roadPoints = 24
     static let routePoints = 96
     static let norm = 1000
-    static let chunk = 234
-    static let maxPackets = 24
+    static let chunk = 234          // v1 最大载荷；v2 由 maxWrite 自适应（<=234）
+    static let headerV2 = 12        // v2 头：#MB + ver(2) + seq(2) + total(2) + idx(2) + chunk(2)
+    static let maxPackets = 32      // 与设备端 NAV_MAP_MAX_PACKETS 一致
+    static let minChunk = 32
     private static let pad = 0.05
     private static let overpassURL = "https://overpass-api.de/api/interpreter"
 
@@ -66,7 +68,8 @@ final class VectorMapWire {
 
     // MARK: - 投影与抽稀
 
-    /// 包围盒等比投影到 0..1000 北朝上，Douglas-Peucker 抽稀
+    /// 投影包围盒只取【路线本身】（+两边各 5% 留白），周边道路按同一投影裁剪到画面内。
+    /// 若把 OSM 道路也纳入包围盒，范围一大且不对称，路线会被压到屏幕一侧只剩一条。
     static func build(route: [GeoPoint], roads: [RoadLine]) -> MapData? {
         guard route.count >= 2 else { return nil }
         var minLat = Double.greatestFiniteMagnitude, maxLat = -Double.greatestFiniteMagnitude
@@ -78,7 +81,6 @@ final class VectorMapWire {
             if p.lng > maxLng { maxLng = p.lng }
         }
         for p in route { include(p) }
-        for r in roads { for p in r.pts { include(p) } }
 
         let cosLat = max(cos((minLat + maxLat) / 2.0 * .pi / 180.0), 0.1)
         let spanX = max((maxLng - minLng) * cosLat, 1e-6)
@@ -87,23 +89,78 @@ final class VectorMapWire {
         let cx = (minLng + maxLng) / 2.0
         let cy = (minLat + maxLat) / 2.0
 
-        func project(_ p: GeoPoint) -> NormPoint {
+        // 不做 0..1000 夹紧的原始投影（后续按正方形裁剪）
+        func projectRaw(_ p: GeoPoint) -> (Double, Double) {
             let usable = Double(norm) * (1.0 - 2 * pad)
             let x = Double(norm) / 2.0 + (p.lng - cx) * cosLat / span * usable
             let y = Double(norm) / 2.0 - (p.lat - cy) / span * usable
-            return (Int(min(max(x, 0), Double(norm)).rounded()),
-                    Int(min(max(y, 0), Double(norm)).rounded()))
+            return (x, y)
+        }
+        func toNorm(_ x: Double, _ y: Double) -> NormPoint {
+            (Int(min(max(x, 0), Double(norm)).rounded()),
+             Int(min(max(y, 0), Double(norm)).rounded()))
+        }
+        func project(_ p: GeoPoint) -> NormPoint {
+            let r = projectRaw(p)
+            return toNorm(r.0, r.1)
         }
 
         let routeNorm = thinTo(simplifyDP(route.map(project), eps: 2.0), maxN: routePoints)
+
+        // 道路：Liang–Barsky 逐段裁剪到 0..1000 正方形内，再抽稀；全在屏外的段丢弃
         var normRoads: [(level: Int, pts: [NormPoint])] = []
         for r in roads {
             if normRoads.count >= maxRoads { break }
-            let rp = thinTo(simplifyDP(r.pts.map(project), eps: 2.0), maxN: roadPoints)
-            if rp.count >= 2 { normRoads.append((max(0, min(2, r.level)), rp)) }
+            let raw = r.pts.map(projectRaw)
+            guard raw.count >= 2 else { continue }
+            var runs: [[NormPoint]] = []
+            var cur: [NormPoint] = []
+            func flushRun() {
+                if cur.count >= 2 { runs.append(cur) }
+                cur = []
+            }
+            for i in 0..<(raw.count - 1) {
+                if let seg = clipSegment(raw[i].0, raw[i].1, raw[i + 1].0, raw[i + 1].1) {
+                    let pa = toNorm(seg.0.0, seg.0.1), pb = toNorm(seg.1.0, seg.1.1)
+                    if cur.isEmpty || cur.last! != pa { flushRun(); cur = [pa] }
+                    if cur.last! != pb { cur.append(pb) }
+                } else {
+                    flushRun()
+                }
+            }
+            flushRun()
+            let lv = max(0, min(2, r.level))
+            for run in runs {
+                if normRoads.count >= maxRoads { break }
+                let rp = thinTo(simplifyDP(run, eps: 2.0), maxN: roadPoints)
+                if rp.count >= 2 { normRoads.append((lv, rp)) }
+            }
         }
         return MapData(roads: normRoads, route: routeNorm, dest: routeNorm.last,
                        cx: cx, cy: cy, cosLat: cosLat, span: span)
+    }
+
+    /// Liang–Barsky 线段裁剪到 [0, norm] 正方形；全在外返回 nil
+    private static func clipSegment(_ x0: Double, _ y0: Double, _ x1: Double, _ y1: Double)
+        -> ((Double, Double), (Double, Double))? {
+        let lo = 0.0, hi = Double(norm)
+        var t0 = 0.0, t1 = 1.0
+        let dx = x1 - x0, dy = y1 - y0
+        func edge(_ p: Double, _ q: Double) -> Bool {
+            if p == 0 { return q >= 0 }
+            let r = q / p
+            if p < 0 {
+                if r > t1 { return false }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return false }
+                if r < t1 { t1 = r }
+            }
+            return true
+        }
+        guard edge(-dx, x0 - lo), edge(dx, hi - x0),
+              edge(-dy, y0 - lo), edge(dy, hi - y0) else { return nil }
+        return ((x0 + t0 * dx, y0 + t0 * dy), (x0 + t1 * dx, y0 + t1 * dy))
     }
 
     /// 迭代版 Douglas-Peucker 抽稀（输入已是 0..1000 坐标）
@@ -174,25 +231,36 @@ final class VectorMapWire {
         return b
     }
 
-    /// 生成 #MB 帧列表：10B 头 + <=234B 载荷，每帧一次 BLE 写入
-    static func encodeFrames(data: MapData, seq: Int) -> [Data] {
-        let payload = encodePayload(data)
-        let total = (payload.count + chunk - 1) / chunk
+    /// 生成 #MB v2 帧列表：12B 头（含 chunk）+ ≤chunk 载荷，每帧一次 BLE 写入。
+    /// chunk 随 maxWrite 自适应：iPhone ATT_MTU=185 → 单次可写约 182B → chunk=170
+    /// （旧版固定 234 + 10B 头需 244，被 guard 跳过，设备永远只显示演示网格）。
+    static func encodeFrames(data: MapData, seq: Int, maxWrite: Int) -> [Data] {
+        let ch = min(chunk, maxWrite - headerV2)
+        guard ch >= minChunk else { return [] }
+        var payload = encodePayload(data)
+        if (payload.count + ch - 1) / ch > maxPackets {
+            let routeBytes = 4 + data.route.count * 4
+            let budget = maxPackets * ch - routeBytes
+            var keep = data.roads.count
+            while keep > 0 && (4 + keep * (2 + roadPoints * 4) + routeBytes) > budget { keep -= 1 }
+            let cut = MapData(roads: Array(data.roads.prefix(keep)), route: data.route, dest: data.dest,
+                              cx: data.cx, cy: data.cy, cosLat: data.cosLat, span: data.span)
+            payload = encodePayload(cut)
+        }
+        let total = (payload.count + ch - 1) / ch
         guard total >= 1 && total <= maxPackets else { return [] }
         let s = seq & 0xFFFF
         var frames: [Data] = []
         for i in 0..<total {
-            let off = i * chunk
-            let len = min(chunk, payload.count - off)
+            let off = i * ch
+            let len = min(ch, payload.count - off)
             var f = [UInt8]()
             f.append(UInt8(ascii: "#")); f.append(UInt8(ascii: "M")); f.append(UInt8(ascii: "B"))
-            f.append(1)
-            f.append(UInt8(truncatingIfNeeded: s))
-            f.append(UInt8(truncatingIfNeeded: s >> 8))
-            f.append(UInt8(truncatingIfNeeded: total))
-            f.append(UInt8(truncatingIfNeeded: total >> 8))
-            f.append(UInt8(truncatingIfNeeded: i))
-            f.append(UInt8(truncatingIfNeeded: i >> 8))
+            f.append(2)
+            f.append(UInt8(truncatingIfNeeded: s));  f.append(UInt8(truncatingIfNeeded: s >> 8))
+            f.append(UInt8(truncatingIfNeeded: total)); f.append(UInt8(truncatingIfNeeded: total >> 8))
+            f.append(UInt8(truncatingIfNeeded: i));  f.append(UInt8(truncatingIfNeeded: i >> 8))
+            f.append(UInt8(truncatingIfNeeded: ch)); f.append(UInt8(truncatingIfNeeded: ch >> 8))
             f.append(contentsOf: payload[off..<(off + len)])
             frames.append(Data(f))
         }

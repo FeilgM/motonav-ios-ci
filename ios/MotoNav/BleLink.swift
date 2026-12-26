@@ -468,11 +468,11 @@ final class BleLink: NSObject, ObservableObject {
         }
     }
 
-    /// 发送一帧完整的 #MB 矢量路网（每帧 <=244B，一次 BLE 写入一帧，顺序不丢）
+    /// 发送 #MB 矢量路网帧（v2 已按 maxWrite 自适应 chunk，每帧 ≤ maxWrite，一次 BLE 写入一帧）
     func sendVectorMap(_ frames: [Data]) {
         guard !frames.isEmpty else { return }
-        guard maxWrite >= 244 else {             // #MB 帧上限 244B，依赖 BLE MTU >= 247
-            MapPipelineTrace.event("vector-map-skip", ["maxWrite": maxWrite, "need": 244])
+        guard maxWrite >= VectorMapWire.headerV2 + VectorMapWire.minChunk else {   // 最小可写 44B
+            MapPipelineTrace.event("vector-map-skip", ["maxWrite": maxWrite, "need": VectorMapWire.headerV2 + VectorMapWire.minChunk])
             return
         }
         vectorMapEnabled = true

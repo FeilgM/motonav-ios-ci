@@ -707,7 +707,7 @@ final class NaviBridge: NSObject, ObservableObject {
         func emit(_ roads: [VectorMapWire.RoadLine]) {
             guard self.vecRouteKey == rk else { return }
             guard let md = VectorMapWire.build(route: route, roads: roads) else { return }
-            let frames = VectorMapWire.encodeFrames(data: md, seq: self.vecSeq + 1)
+            let frames = VectorMapWire.encodeFrames(data: md, seq: self.vecSeq + 1, maxWrite: BleLink.shared.maxWrite)
             if frames.isEmpty { return }
             self.vecSeq = (self.vecSeq + 1) & 0xFFFF
             if self.vecSeq == 0 { self.vecSeq = 1 }
